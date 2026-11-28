@@ -4,7 +4,7 @@ PyTorch の `DataLoader` をラップし、学習ループがバッチを要求�
 
 ## 使用方法
 
-Python 3.10～3.14、PyTorch 2.10（共通の Stream / Event API および accelerator API）が必要です。テスト用のローカル環境については、後述の uv による環境構築手順を参照してください。
+Python 3.10～3.14、PyTorch 2.10 以降（共通の Stream / Event API および accelerator API）が必要です。テスト用のローカル環境については、後述の uv による環境構築手順を参照してください。
 
 ```python
 import torch
@@ -70,51 +70,115 @@ with DevicePrefetchDataLoader(base_loader, 4, device) as loader:
 
 ## テスト環境の構築と実行
 
-uv によるテスト環境は、64 ビット版 Windows（x86-64）および Linux（x86-64）を対象としています。[公式インストールガイド](https://docs.astral.sh/uv/getting-started/installation/) に従って、uv 0.10.0 以降をインストールしてください。
+Windows および Linux（x86-64）を想定しています。[公式インストールガイド](https://docs.astral.sh/uv/getting-started/installation/) に従って uv 0.10.0 以降をインストールし、PATH から実行できるようにしてください。新しい GPU やドライバへの対応のため、uv は最新版を推奨します。
 
-`.python-version` により Python 3.13 が選択されます。テスト用の依存関係グループでは PyTorch 2.10.0 にバージョンを固定しています。`src/` 配下のパッケージは uv によって編集可能モード（editable install）でインストールされるため、`PYTHONPATH` を別途設定する必要はありません。
+### セットアップスクリプト（推奨）
 
-以下のコマンドはリポジトリのルートディレクトリで実行してください。
-
-### CPU 環境（デフォルト）
+リポジトリのルートディレクトリで、以下を実行してください。Windows と Linux で共通の手順です。
 
 ```sh
-uv sync
-uv run python -m unittest discover -s tests -v
+python setup_env.py
 ```
 
-初回の `uv sync` により、仮想環境 `.venv` とロックファイル `uv.lock` が生成されます。デフォルトでは CPU 版 PyTorch が選択されるため、GPU や CUDA Toolkit は不要です。
-
-### NVIDIA CUDA 12.8 環境
-
-対応する NVIDIA ドライバがインストールされている環境で実行してください。
+Linux などで `python` コマンドがない場合は `python3` を使用してください。スクリプトの実行には Python 3.10 以降が必要です。uv から起動することもできます（プロジェクト同期を行わないため `--no-project` を指定します）。
 
 ```sh
-uv sync --no-default-groups --group cu128
-uv run --no-default-groups --group cu128 python -m unittest discover -s tests -v
+uv run --no-project --python 3.13 setup_env.py
 ```
 
-インストールされた PyTorch のバージョン、CUDA のバージョン、および CUDA の利用可否は、以下のコマンドで確認できます。
+スクリプトは以下の処理を行います。
+
+1. `.python-version` に指定された Python（デフォルトは 3.13）で仮想環境 `.venv` を作成します。
+2. `uv pip install --torch-backend=auto -e .` に相当する処理を実行し、対応する PyTorch とライブラリ本体をインストールします。ライブラリ本体は編集可能モード（editable install）でインストールします。
+3. テスト実行を指定された場合は、作成した仮想環境の Python を直接実行します。
+
+Windows と Linux の仮想環境内の Python のパスはスクリプトが判別します。仮想環境の有効化や `PYTHONPATH` の設定は不要です。すべてのコマンドはスクリプトのあるリポジトリを基準に実行します。
+
+### テストの実行
+
+環境構築とテストをまとめて実行する場合：
 
 ```sh
-uv run --no-default-groups --group cu128 python -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available())"
+python setup_env.py --test
 ```
 
-### Intel XPU 環境
-
-対応する Intel GPU およびドライバが利用できる環境で実行してください。
+既に構築済みの環境でテストのみを実行する場合：
 
 ```sh
-uv sync --no-default-groups --group xpu
-uv run --no-default-groups --group xpu python -m unittest discover -s tests -v
+python setup_env.py --test-only
 ```
 
-### バックエンドの切り替えと注意点
+`--test-only` はパッケージのインストールや同期を行いません。対応するデバイスが利用できない場合、CUDA / ROCm および XPU のテストは自動的にスキップされます。テストには Python 標準ライブラリの `unittest` を使用します。
 
-- 依存関係グループ `cpu`、`cu128`、`xpu` は排他的です。
-- `uv sync` と `uv run` では、同じグループを指定してください。グループを指定せずに実行すると、デフォルトの CPU 環境が選択されます。
-- バックエンドごとに仮想環境を分離する場合は、環境変数 `UV_PROJECT_ENVIRONMENT` に異なる環境のパスを指定してください。
-- CUDA / ROCm および XPU のテストは、対応するデバイスが利用できない場合、自動的にスキップされます。なお、ROCm 専用の uv 環境設定は用意していません。
-- テストには Python 標準ライブラリの `unittest` を使用するため、追加のテストフレームワークは不要です。
+### バックエンドと仮想環境の指定
 
-初回の `uv sync` が成功したら、生成された `uv.lock` をコミットすることで、間接依存関係を含めたバージョンを固定できます。以降は同じグループ指定とともに `uv sync --locked` および `uv run --locked` を使用できます。
+デフォルトでは `--torch-backend=auto` を使用します。uv が GPU とドライバを検出し、利用できる PyTorch の配布インデックスを選択します。自動検出の対応範囲は uv のバージョン、OS、ドライバ、および PyTorch の配布状況に依存します。自動選択で意図した結果が得られない場合は、バックエンドを明示してください。
+
+```sh
+# CPU
+python setup_env.py --torch-backend=cpu --venv .venv-cpu --test
+
+# Intel XPU
+python setup_env.py --torch-backend=xpu --venv .venv-xpu --test
+
+# CUDA のバージョンを明示する場合（例：CUDA 12.8）
+python setup_env.py --torch-backend=cu128 --venv .venv-cu128 --test
+```
+
+別の環境でテストのみを実行する場合：
+
+```sh
+python setup_env.py --venv .venv-xpu --test-only
+```
+
+公式配布の CUDA 版と XPU 版は別々の PyTorch ビルドなので、両方のバックエンドを検証する場合は仮想環境を分離してください。ROCm 版 PyTorch は AMD GPU を `torch.cuda` API で扱います。
+
+### スクリプトのオプション
+
+| オプション | 説明 |
+| --- | --- |
+| `--python VERSION` | 仮想環境で使用する Python のバージョン。省略時は `.python-version` を参照 |
+| `--venv PATH` | 仮想環境のパス。省略時は `.venv`。相対パスはリポジトリのルート基準 |
+| `--torch-backend BACKEND` | PyTorch のバックエンド。省略時は `auto` |
+| `--test` | インストール成功後にテストを実行 |
+| `--test-only` | 既存環境でテストだけを実行 |
+| `--recreate` | 既存の仮想環境を削除して再作成 |
+| `--help` | 使用方法を表示 |
+
+既存の仮想環境はデフォルトでは上書きしません。再構築する場合は、その環境の内容が削除されることを確認の上、以下を実行してください。
+
+```sh
+python setup_env.py --recreate --test
+```
+
+再構築対象の仮想環境内からスクリプトを実行することはできません。対象環境を無効化し、別の Python から実行してください。仮想環境ではない既存ディレクトリは `--recreate` を指定しても削除しません。
+
+### 手動で環境を構築する場合
+
+従来の uv コマンドを直接実行する方法も利用できます。新規の `.venv` に対してリポジトリのルートで実行してください。
+
+```sh
+uv venv --python 3.13
+uv pip install --torch-backend=auto -e .
+uv run --no-sync python -m unittest discover -s tests -v
+```
+
+`pyproject.toml` の `[tool.uv.pip]` に `torch-backend = "auto"` を設定しています。`--torch-backend` は `uv pip` 系のコマンドのみで有効であり、`uv sync` による通常のプロジェクト同期では使用できません。通常の `uv run` によって選択済みの PyTorch が置き換えられる可能性があるため、手動でテストする場合は `--no-sync` を指定してください。
+
+### インストール結果と再現性
+
+デフォルト環境にインストールされた PyTorch のバージョンとデバイスの利用可否を確認できます。
+
+```sh
+uv run --no-sync python -c "import torch; print('PyTorch:', torch.__version__); print('CUDA:', torch.version.cuda, torch.cuda.is_available()); print('ROCm:', torch.version.hip); print('XPU:', torch.xpu.is_available())"
+```
+
+PyTorch の依存条件は 2.10 以降です。CUDA のバージョンは固定していません。過去のテスト環境は Python 3.13 / PyTorch 2.10.0 です。特定の版で再現する場合は、対応するインデックスにその版が存在することを確認し、新規環境で例えば次を実行してください。
+
+```sh
+uv pip install --torch-backend=auto -e . "torch==2.10.0"
+```
+
+バックエンドによって配布されるビルドが異なるため、この環境構築方法では `uv.lock` の生成・更新は行いません。実験時は使用した PyTorch のバージョンとバックエンドを記録してください。
+
+参考：[uv の PyTorch 連携ガイド](https://docs.astral.sh/uv/guides/integration/pytorch/#automatic-backend-selection)
