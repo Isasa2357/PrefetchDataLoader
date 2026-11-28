@@ -8,6 +8,7 @@ dependencies = ["torch>=2.10"]
 
 [project.optional-dependencies]
 test = ["numpy"]
+flowers = ["numpy", "pillow>=9.1"]
 
 [build-system]
 requires = ["setuptools>=77"]

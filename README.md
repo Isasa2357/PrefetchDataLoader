@@ -203,14 +203,14 @@ uv pip install --torch-backend=auto -e ".[test]" "torch==2.10.0"
 `run_benchmark.py` は構築済みの環境で測定を実行します。環境の選択規則は機能テストと共通です。以下はリポジトリ直下にある CUDA 環境での例です。ROCm は `--device cuda:0`、XPU は `--device xpu:0` で指定できます。
 
 ```sh
-# 各段階のスループット。ウォームアップ後の500ステップを各条件5回測定
-python run_benchmark.py --venv .venv-cuda --stages A B C D E --include-blocking --warmup-steps 50 --steps 500 --repeats 5 --output benchmark-results/stages.json
+# 各段階のスループット。ウォームアップ後の500バッチを各条件5回測定
+python run_benchmark.py --venv .venv-cuda --model resnet34 --stages A B C D E --include-blocking --warmup-batches 50 --batches 500 --repeats 5 --output benchmark-results/stages.json
 
 # CPU ロードを取り除いた D で転送と学習を診断
-python run_benchmark.py --venv .venv-cuda --stages D --profile --warmup-steps 50 --steps 500 --repeats 3 --output benchmark-results/pinned_profile.json
+python run_benchmark.py --venv .venv-cuda --stages D --profile --warmup-batches 50 --batches 500 --repeats 3 --output benchmark-results/pinned_profile.json
 
 # W8/P4 の取得遅延を時系列で調べる
-python run_benchmark.py --venv .venv-cuda --stages E --modes non_blocking on_demand threaded --workers 8 --cpu-prefetch 4 --profile --steps 500 --output benchmark-results/w8p4_profile.json
+python run_benchmark.py --venv .venv-cuda --stages E --modes non_blocking on_demand threaded --workers 8 --cpu-prefetch 4 --profile --batches 500 --output benchmark-results/w8p4_profile.json
 ```
 
 ### 段階と転送方式
@@ -229,9 +229,9 @@ B の事前確保バッファは転送単体の試験専用です。学習を行
 
 ### 測定条件
 
-合成 RGB FP32 画像と固定ラベルを順番に使います。A/E は各サンプルを DataLoader で collate し、B/D は計測前に同じバッチ列をピン留めし、C は同じバッチ列をデバイスに配置します。`--resident-batches N` はこの共通のバッチ周期を最大 N 個に制限します。画像数がバッチサイズで割り切れないとき、完全な周期は `画像数 / gcd(画像数, バッチサイズ)` バッチになるため、常駐メモリを抑えたいときは上限を指定してください。既定値では128枚を32枚ずつ、4バッチで循環します。
+既定の `--dataset synthetic` では合成 RGB FP32 画像と固定ラベルを順番に使います。A/E は各サンプルを DataLoader で collate し、B/D は計測前に同じバッチ列をピン留めし、C は同じバッチ列をデバイスに配置します。`--resident-batches N` はこの共通のバッチ周期を最大 N 個に制限します。画像数がバッチサイズで割り切れないとき、完全な周期は `画像数 / gcd(画像数, バッチサイズ)` バッチになるため、常駐メモリを抑えたいときは上限を指定してください。既定値では128枚を32枚ずつ、4バッチで循環します。
 
-学習には小規模 CNN（3段の Depthwise Separable Convolution）、Cross Entropy Loss、SGD（学習率 0.01、momentum 0.9）を使用します。各試行で同じシードからモデルと optimizer を初期化し、Forward、Backward、パラメータ更新まで実行します。各段階の中で試行ごとに比較順を反転します。
+`--model` で `resnet18`、`resnet34`（既定）、`resnet50` を選択できます。最終層の出力数はデータセットのクラス数に合わせます。各試行で同じシードからモデルと optimizer を初期化し、Cross Entropy Loss と SGD（学習率 0.01、momentum 0.9）で Forward、Backward、パラメータ更新まで実行します。各段階の中で試行ごとに比較順を反転します。
 
 | 設定 | 既定値 | CLI |
 | --- | ---: | --- |
@@ -239,19 +239,75 @@ B の事前確保バッファは転送単体の試験専用です。学習を行
 | 画像バンク枚数 | 128 | `--bank-size` |
 | CPU ワーカー数・ワーカーあたりの先読み数 | 4、2 | `--workers`、`--cpu-prefetch` |
 | THREADED のデバイス先読み枠数 | 4 | `--device-prefetch` |
-| ウォームアップ・測定ステップ数 | 20、100 | `--warmup-steps`、`--steps` |
+| ウォームアップ・測定バッチ数 | 20、100 | `--warmup-batches`、`--batches` |
 | 試行回数 | 3 | `--repeats` |
 | メインプロセスの CPU スレッド数・シード | 2、1234 | `--cpu-threads`、`--seed` |
 
 A/E はワーカー数が正なら persistent workers と spawn を使います。`--no-pin-memory` は A/E の CPU DataLoader に適用されます。B/D の GPU 測定では常にピン留めします。`--device cpu` は全段階の動作確認に使えます。この場合は GPU 転送帯域・Event 時間・GPU メモリ量を出力しません。既定の画像データは約18.375 MiB/バッチです。Linux のマルチワーカーで共有メモリが足りない場合は、ワーカー数や先読み枠数を減らしてください。
 
+### Flowers の実画像でワーカー数を比較する
+
+`--dataset flowers` の既定の配置先は `benchmark_dataset/flower_photos/` で、その直下の `daisy`、`dandelion`、`roses`、`sunflowers`、`tulips` をクラスとします。別の配置先は `--flowers-root PATH` で指定します。
+
+A/E では各サンプルの取得時に JPEG を開き、RGB へデコードし、バイリニア補間で指定サイズの正方形にリサイズして、0〜1 の FP32 に変換します。5クラス分類のモデルを使い、画像順は試行ごとに同じシードで固定します。全画像を一巡すると先頭に戻り、再度デコードします。OS のファイルキャッシュは通常どおり有効です。
+
+Flowers 用の追加依存は、測定前に対象環境に一度インストールします。以下は Windows の PowerShell での例です。Linux では仮想環境内の Python を `.venv-cuda/bin/python` と指定します。
+
+```powershell
+uv pip install --python .venv-cuda/Scripts/python.exe --torch-backend=auto -e ".[flowers]"
+
+foreach ($workers in 0, 4, 8) {
+    python run_benchmark.py --venv .venv-cuda --device cuda:0 --dataset flowers --stages E --modes non_blocking threaded --workers $workers --warmup-batches 32 --batches 240 --repeats 4 --output "benchmark-results/flowers-w$workers.json"
+}
+```
+
+### Flowers のバッチを事前に用意して並列転送を測る
+
+段階 D は、同じ順序の画像とラベルを計測前にすべてバッチ化し、ピン留めした CPU メモリから繰り返し読み出します。標準方式は学習 Stream 上で非同期転送を行い、THREADED は専用 Stream 上で先行転送します。段階 C は同じバッチを GPU に置いた状態で学習します。どちらも測定区間内で JPEG 読み込みやワーカー起動は発生しません。B/C/D を含む Flowers 測定では、既定で最大8バッチを用意します。`--resident-batches` で変更でき、同時に指定した A/E にも同じ画像周期を適用します。
+
+以下は3モデルの速度を順番に測る PowerShell の実行例です。
+
+```powershell
+foreach ($model in 'resnet18', 'resnet34', 'resnet50') {
+    python run_benchmark.py --venv .venv-cuda --device cuda:0 --model $model --dataset flowers --stages D C --modes non_blocking threaded --workers 0 --resident-batches 8 --warmup-batches 32 --batches 96 --repeats 6 --output "benchmark-results/resnet-comparison/$model.json"
+}
+```
+
+#### ResNet-18・34・50 の測定結果（2026-11-28）
+
+Windows 11、NVIDIA GeForce RTX 5060 Laptop GPU、PyTorch 2.15.0+cu132（CUDA 13.2）で測定しました。Flowers の同じ256枚を 224×224 の RGB FP32 に変換し、32枚ずつ8バッチで循環させました。デバイス先読みは4バッチです。各試行は32バッチでウォームアップした後、続く96バッチの Forward・Backward・SGD 更新を測定しました。プロファイルは無効で、標準とプリフェッチの実行順は試行ごとに反転しています。
+
+**この表の1バッチは画像32枚です。** 画像テンソルの形状は `[32, 3, 224, 224]`（枚数、RGB チャネル、高さ、幅）、型は FP32 です。画像だけで 18.375 MiB、これに正解ラベル32個（int64、計256バイト）が加わります。
+
+各方式の列は1バッチあたりの処理時間 **ms/batch** と、括弧内にスループット（枚/秒）を示します。いずれも6試行の中央値です。短縮率は標準方式の1バッチあたりの処理時間を基準としています。
+
+| モデル | 標準の非同期転送（D） | DevicePrefetchDataLoader（D） | GPU 常駐（C） | 短縮時間（ms/batch） | 短縮率 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| ResNet-18 | 47.855（668.7） | 46.434（689.1） | 46.353（690.3） | 1.421 ms | 2.97% |
+| ResNet-34 | 80.061（399.7） | 78.648（406.9） | 78.471（407.8） | 1.413 ms | 1.76% |
+| ResNet-50 | 146.661（218.2） | 145.223（220.4） | 145.201（220.4） | 1.438 ms | 0.98% |
+
+3モデルとも6試行すべてでプリフェッチが高速でした。入力サイズと転送量は共通で、短縮時間はどのモデルでも約1.4 ms/batch です。学習時間が長い ResNet-50 では相対的な短縮率が小さくなりました。この測定は CPU バッチが準備済みの条件で、JPEG デコードやバッチ生成の待ち時間は含みません。
+
+#### 転送区間のプロファイル
+
+転送と演算の重なりを診断する場合は、別の出力ファイルに記録します。
+
+```sh
+python run_benchmark.py --venv .venv-cuda --device cuda:0 --model resnet34 --dataset flowers --stages D --modes non_blocking threaded --workers 0 --resident-batches 8 --warmup-batches 32 --batches 96 --repeats 2 --profile --output benchmark-results/resnet34-profile.json
+```
+
+以前に同じ環境で実施した ResNet-34 のプロファイル2試行では、測定対象の転送 Event 時間が学習 Event 区間と重なる割合は標準方式で 0%、THREADED で 100% でした。THREADED のキュー空観測率は両試行とも 0% です。
+
 ### JSON の読み方
 
-`--output PATH` は設定、段階・方式別の集計（`summary[段階][方式]`）、試行（`trials`）を JSON に保存します（`schema_version=2`）。通常の速度比較には `profiled=false` の試行を使います。`ms_per_step` はウォームアップ後から最終 Stream 同期までの実時間を測定ステップ数で割った値です。起動とエポック終了処理は計測外です。測定開始時は学習 Stream を同期し、先読み済みのバッチは引き継ぎます。実効速度は段階内の試行中央値で比較します。
+`--output PATH` は設定、段階・方式別の集計（`summary[段階][方式]`）、試行（`trials`）を JSON に保存します（`schema_version=2`）。通常の速度比較には `profiled=false` の試行を使います。`ms_per_step` はウォームアップ後から最終 Stream 同期までの実時間を測定バッチ数で割った値です。起動とエポック終了処理は計測外です。測定開始時は学習 Stream を同期し、先読み済みのバッチは引き継ぎます。実効速度は段階内の試行中央値で比較します。
 
-`iterations` は測定ステップ順の時系列です。`step` は測定開始から、`data_id` はウォームアップを含むバッチ列の先頭から、それぞれ 0 を起点に数えます。`host_next_ms` は利用側の `next()`、`host_iteration_ms` はバッチ要求からそのステップの CPU 処理・命令発行終了までの実時間です。GPU の非同期処理はその後も続きます。`statistics` は各指標の平均・中央値・母標準偏差・P95・P99 を持ちます。パーセンタイルには nearest-rank 法を使います。
+`iterations` は測定バッチ順の時系列です。既存の JSON キー `step` は測定開始からのバッチ番号、`data_id` はウォームアップを含むバッチ番号です。どちらも 0 から数えます。`host_next_ms` は利用側の `next()`、`host_iteration_ms` はバッチ要求からそのバッチの CPU 処理・命令発行終了までの実時間です。GPU の非同期処理はその後も続きます。`statistics` は各指標の平均・中央値・母標準偏差・P95・P99 を持ちます。パーセンタイルには nearest-rank 法を使います。
 
 #### `--profile` で追加する指標
+
+転送と学習を両方測る試行の `upload_compute_overlap_pct` は、転送 Event 区間のうち、いずれかのバッチの学習 Event 区間と重なった時間の割合です。先頭の測定バッチの学習開始から最後の学習終了までを対象にし、その外に先読みされた転送は分母から除きます。対象区間内に転送がない場合は `null` です。
 
 | 指標 | 読み方 |
 | --- | --- |
@@ -259,23 +315,23 @@ A/E はワーカー数が正なら persistent workers と spawn を使います�
 | `upload_submit_ms` / `upload_gpu_ms` | CPU の転送 API 呼び出し時間 / 転送 Stream 上で画像とラベルの転送を挟んだ Event 間隔。同期コピーの CPU 時間には待機も含む |
 | `free_slot_wait_ms` / `ready_slot_wait_ms` | THREADED の空きスロット待ち / 利用側のキュー取得にかかった時間 |
 | `ready_queue_size` / `queue_empty_rate` | THREADED の要求直前に観測した、転送命令発行済みの未取得バッチ数（終端通知を除く） / 空なら1、その他は0。試行全体の平均が空キュー観測率 |
-| `compute_gpu_ms` / `compute_gap_gpu_ms` | 学習 Stream 上で学習処理を挟んだ Event 間隔 / 直前の測定ステップの学習終了から今回の学習開始までの間隔 |
+| `compute_gpu_ms` / `compute_gap_gpu_ms` | 学習 Stream 上で学習処理を挟んだ Event 間隔 / 直前の測定バッチの学習終了から今回の学習開始までの間隔 |
 | `upload_start_ms`, `upload_end_ms`, `compute_start_ms`, `compute_end_ms` | 試行共通の GPU Event を原点とする時刻。前後のバッチを含めて転送区間と学習区間の重なりを追跡できる |
 | `peak_allocated_memory` / `peak_reserved_memory` | ウォームアップ直後にピーク統計をリセットして得た、試行単位の Tensor 確保量 / Allocator 予約量のピーク（バイト）。開始時に生存するモデルやバッチも含む |
 
 キューの観測後、取得するまでに Uploader が新しいバッチを投入することがあります。キューに入る時点で発行済みの転送は、専用 Stream 上で実行待ちの場合があります。Event の経過時間は測定区間の同期後にまとめて読み取ります。学習 Stream の区間やその間の空白には、転送、他の Stream の活動、CPU からの命令待ちが含まれ得ます。GPU 全体のアイドル率や個々のカーネルの稼働時間を知るには、デバイストレースを参照してください。[PyTorch の Event API](https://docs.pytorch.org/docs/stable/generated/torch.Event.html)
 
-### Windows / CUDA での測定例
+### Windows / CUDA での測定例（旧モデル small_cnn）
 
-Windows 11、RTX 5060 Laptop GPU、PyTorch 2.15.0+cu132 で、上記の500ステップ・5試行のコマンドを実行しました。下表はプロファイル無効時の ms/step の試行中央値です。E は4ワーカー、CPU 先読み2、デバイス先読み4です。
+以下は旧モデルの小規模 CNN を Windows 11、RTX 5060 Laptop GPU、PyTorch 2.15.0+cu132 で測定した記録です。下表は500バッチ・5試行、プロファイル無効時の ms/batch の試行中央値です。E は4ワーカー、CPU 先読み2、デバイス先読み4です。
 
 | 段階 | BLOCKING | NON_BLOCKING | ON_DEMAND | THREADED |
 | --- | ---: | ---: | ---: | ---: |
 | D（ピン留め済みバッチ） | 5.666 | 5.380 | 4.053 | 4.052 |
 | E（CPU DataLoader を含む） | 8.573 | 8.614 | 8.659 | 8.746 |
 
-D の THREADED は NON_BLOCKING より24.7%短く、GPU 常駐の C（3.910 ms/step）に近づきました。B の実効帯域は `to()`、事前確保した宛先への `copy_()` ともに13.33 GiB/s でした。A の CPU バッチ供給単体で7.603 ms/step を要し、E では D で得られた時間短縮が現れませんでした。
+D の THREADED は NON_BLOCKING より24.7%短く、GPU 常駐の C（3.910 ms/batch）に近づきました。B の実効帯域は `to()`、事前確保した宛先への `copy_()` ともに13.33 GiB/s でした。A の CPU バッチ供給単体で7.603 ms/batch を要し、E では D で得られた時間短縮が現れませんでした。
 
-別の診断では、8ワーカー、CPU 先読み4、ウォームアップ50、300ステップ × 3試行で D/E の `non_blocking on_demand threaded` を `--profile` 付きで測定しました。E の THREADED のキュー取得待ち P95 は31.27 ms、Uploader の CPU バッチ取得 P95 は46.40 ms、転送 Event 区間の P95 は1.44 ms でした（各試行の P95 の中央値）。キュー取得待ちが20 ms 以上だった110件すべてで、同じバッチの CPU 取得も20 ms 以上でした。今回の長い待ちは CPU バッチの供給段階まで絞れます。ワーカー、collate、ピン留めの内訳はこの測定範囲外です。
+別の診断では、8ワーカー、CPU 先読み4、ウォームアップ50バッチ、測定300バッチ × 3試行で D/E の `non_blocking on_demand threaded` を `--profile` 付きで測定しました。E の THREADED のキュー取得待ち P95 は31.27 ms、Uploader の CPU バッチ取得 P95 は46.40 ms、転送 Event 区間の P95 は1.44 ms でした（各試行の P95 の中央値）。キュー取得待ちが20 ms 以上だった110件すべてで、同じバッチの CPU 取得も20 ms 以上でした。今回の長い待ちは CPU バッチの供給段階まで絞れます。ワーカー、collate、ピン留めの内訳はこの測定範囲外です。
 
-同じ300ステップ × 3試行でプロファイルを無効にすると、W8/P4 の E は NON_BLOCKING が8.576、THREADED が8.939 ms/step でした。一方、この RAM 上の合成データを `--workers 0` で供給すると A は1.721 ms/step になり、E の THREADED は3試行とも NON_BLOCKING より短くなりました。中央値は NON_BLOCKING が6.426、ON_DEMAND が5.774、THREADED が4.043 ms/step です。ディスク読み込みや画像のデコードを行うデータセットでは、ワーカー数と CPU 供給時間の関係を改めて測定してください。
+同じ300バッチ × 3試行でプロファイルを無効にすると、W8/P4 の E は NON_BLOCKING が8.576、THREADED が8.939 ms/batch でした。一方、この RAM 上の合成データを `--workers 0` で供給すると A は1.721 ms/batch になり、E の THREADED は3試行とも NON_BLOCKING より短くなりました。中央値は NON_BLOCKING が6.426、ON_DEMAND が5.774、THREADED が4.043 ms/batch です。ディスク読み込みや画像のデコードを行うデータセットでは、ワーカー数と CPU 供給時間の関係を改めて測定してください。

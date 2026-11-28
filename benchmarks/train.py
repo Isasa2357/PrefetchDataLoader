@@ -16,11 +16,15 @@ from prefetch_dataloader import DevicePrefetchDataLoader
 from prefetch_dataloader._profiling import UploadSample, timing_event
 from prefetch_dataloader.util import empty_like_list_tensor
 
+from .flowers import FlowerPhotos
+from .resnet import RESNET_MODELS, make_model
 from .pipelines import BatchBank, on_demand, transfer
 
 
 class SyntheticImages(Dataset):
     """A deterministic, RAM-resident image bank; no disk I/O or decoding."""
+
+    num_classes = 10
 
     def __init__(self, size: int, bank_size: int, image_size: int, seed: int, cycle_images: int):
         self.size = size
@@ -35,24 +39,6 @@ class SyntheticImages(Dataset):
     def __getitem__(self, index):
         index = index % self.cycle_images % len(self.labels)
         return self.images[index], self.labels[index]
-
-
-def dsconv(cin: int, cout: int, stride: int) -> nn.Sequential:
-    return nn.Sequential(
-        nn.Conv2d(cin, cin, 3, stride=stride, padding=1, groups=cin, bias=False),
-        nn.BatchNorm2d(cin), nn.ReLU(inplace=True),
-        nn.Conv2d(cin, cout, 1, bias=False),
-        nn.BatchNorm2d(cout), nn.ReLU(inplace=True),
-    )
-
-
-def make_model() -> nn.Module:
-    return nn.Sequential(
-        nn.Conv2d(3, 16, 3, stride=2, padding=1, bias=False),
-        nn.BatchNorm2d(16), nn.ReLU(inplace=True),
-        dsconv(16, 32, 2), dsconv(32, 64, 2), dsconv(64, 128, 2),
-        nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(128, 10),
-    )
 
 
 def positive(value: str) -> int:
@@ -73,14 +59,20 @@ def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
         epilog="Use run_benchmark.py --venv PATH to select an existing environment.")
     p.add_argument("--device", default="auto", help="auto, cuda:0, xpu:0, or cpu (smoke test)")
+    p.add_argument("--dataset", choices=["synthetic", "flowers"], default="synthetic")
+    p.add_argument("--model", choices=tuple(RESNET_MODELS), default="resnet34")
+    p.add_argument("--flowers-root", default="benchmark_dataset/flower_photos",
+                   help="directory containing the five Flowers class folders")
     p.add_argument("--batch-size", type=positive, default=32)
     p.add_argument("--image-size", type=positive, default=224)
     p.add_argument("--bank-size", type=positive, default=128, help="number of distinct synthetic images")
     p.add_argument("--workers", type=nonnegative, default=4)
     p.add_argument("--cpu-prefetch", type=positive, default=2, help="batches per CPU worker")
     p.add_argument("--device-prefetch", type=positive, default=4)
-    p.add_argument("--warmup-steps", type=positive, default=20)
-    p.add_argument("--steps", type=positive, default=100, help="measured training steps per trial")
+    p.add_argument("--warmup-batches", "--warmup-steps", dest="warmup_steps", metavar="N",
+                   type=positive, default=20, help="warmup batches per trial")
+    p.add_argument("--batches", "--steps", dest="steps", metavar="N",
+                   type=positive, default=100, help="measured batches per trial")
     p.add_argument("--repeats", type=positive, default=3)
     p.add_argument("--cpu-threads", type=positive, default=2)
     p.add_argument("--seed", type=int, default=1234)
@@ -140,6 +132,28 @@ def distribution(values):
                 p99=ordered[math.ceil(.99 * len(ordered)) - 1])
 
 
+def upload_compute_overlap_pct(iterations):
+    """Fraction of measured upload event time covered by any measured training interval."""
+    first = iterations[0]["compute_start_ms"]
+    last = iterations[-1]["compute_end_ms"]
+    upload_ms = overlap_ms = 0.0
+    j = 0
+    for row in iterations:
+        begin = max(first, row["upload_start_ms"])
+        end = min(last, row["upload_end_ms"])
+        if end <= begin:
+            continue
+        upload_ms += end - begin
+        while j < len(iterations) and iterations[j]["compute_end_ms"] <= begin:
+            j += 1
+        i = j
+        while i < len(iterations) and iterations[i]["compute_start_ms"] < end:
+            compute = iterations[i]
+            overlap_ms += max(0.0, min(end, compute["compute_end_ms"]) - max(begin, compute["compute_start_ms"]))
+            i += 1
+    return 100 * overlap_ms / upload_ms if upload_ms else None
+
+
 def stage_modes(stage, args):
     if stage == "A":
         return ["cpu_loader"]
@@ -155,7 +169,7 @@ def stage_modes(stage, args):
     return modes
 
 
-def trial(args, source, device, stage, mode, repeat):
+def trial(args, source, device, stage, mode, repeat, num_classes=10):
     training = stage in "CDE"
     accelerator = stage != "A" and device.type != "cpu"
     stream = torch.accelerator.current_stream(device) if accelerator else None
@@ -164,7 +178,7 @@ def trial(args, source, device, stage, mode, repeat):
         memory.empty_cache()
     if training:
         torch.manual_seed(args.seed)
-        model = make_model().to(device).train()
+        model = make_model(num_classes, args.model).to(device).train()
         optimizer = torch.optim.SGD(model.parameters(), lr=0.01, momentum=0.9)
         criterion = nn.CrossEntropyLoss()
     buffers = empty_like_list_tensor(source.batches[0], device) if mode == "copy_" else None
@@ -273,6 +287,8 @@ def trial(args, source, device, stage, mode, repeat):
                   iterations=iterations, statistics=stats, final_loss=final_loss, **peak)
     if "queue_empty_rate" in stats:
         result["queue_empty_rate"] = stats["queue_empty_rate"]["mean"]
+    if compute_events and "upload_gpu_ms" in stats:
+        result["upload_compute_overlap_pct"] = upload_compute_overlap_pct(iterations)
     if stage == "B" and accelerator:
         nbytes = sum(t.numel() * t.element_size() for t in source.batches[0])
         result["effective_gib_per_s"] = nbytes * args.steps / elapsed / 2**30
@@ -309,13 +325,23 @@ def source_for_stage(stage, args, dataset, device):
                      args.warmup_steps + args.steps, pinned=stage in "BD" and device.type != "cpu")
 
 
-def main(argv=None):
-    args = parse_args(argv)
-    device = choose_device(args.device)
-    torch.set_num_threads(args.cpu_threads)
-    if device.type != "cpu":
-        torch.get_device_module(device).set_device(device)
+def make_dataset(args):
     steps = args.warmup_steps + args.steps
+    if args.dataset == "flowers":
+        try:
+            from PIL import __version__ as pillow_version
+            import numpy
+        except ImportError as exc:
+            raise SystemExit("Install the optional [flowers] dependencies before running the benchmark") from exc
+        cycle = args.resident_batches
+        if cycle is None and any(stage in "BCD" for stage in args.stages):
+            cycle = 8  # Bound the default prepared bank on both host and device.
+        cycle = min(steps, cycle or steps)
+        dataset = FlowerPhotos(Path(args.flowers_root), steps * args.batch_size, args.image_size,
+                              args.seed, cycle_images=cycle * args.batch_size)
+        return dataset, dict(flowers_root=str(dataset.root), jpeg_count=len(dataset.samples), cycle_batches=cycle,
+                             classes=dataset.classes, pillow_version=pillow_version, numpy_version=numpy.__version__,
+                             preprocessing="JPEG -> RGB -> bilinear square resize -> CHW float32 [0,1]")
     bank_size = min(args.bank_size, steps * args.batch_size)
     # Smallest whole-batch period preserving the original sample order.
     cycle = min(steps, bank_size // math.gcd(bank_size, args.batch_size))
@@ -324,15 +350,26 @@ def main(argv=None):
     cycle_images = cycle * args.batch_size
     dataset = SyntheticImages(steps * args.batch_size, min(bank_size, cycle_images),
                               args.image_size, args.seed, cycle_images)
+    return dataset, dict(cycle_batches=cycle, actual_bank_size=len(dataset.labels))
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    device = choose_device(args.device)
+    torch.set_num_threads(args.cpu_threads)
+    if device.type != "cpu":
+        torch.get_device_module(device).set_device(device)
+    dataset, dataset_config = make_dataset(args)
     config = vars(args).copy()
+    config.update(dataset_config)
     config.update(output=str(args.output) if args.output else None,
                   resolved_device=str(device), torch_version=str(torch.__version__),
                   cuda_version=torch.version.cuda, hip_version=torch.version.hip,
                   device_name=torch.get_device_module(device).get_device_name(device) if device.type != "cpu" else platform.processor(),
                   platform=platform.platform(), logical_cpus=os.cpu_count(),
                   loader_pin_memory=device.type != "cpu" and not args.no_pin_memory,
-                  bank_pinned=device.type != "cpu", cycle_batches=cycle,
-                  model="small depthwise-separable CNN", actual_bank_size=len(dataset.labels),
+                  bank_pinned=device.type != "cpu" and any(stage in "BD" for stage in args.stages),
+                  num_classes=dataset.num_classes,
                   batch_mib=args.batch_size * (3 * args.image_size**2 * 4 + 8) / 2**20)
     print(json.dumps(config, indent=2), flush=True)
     if device.type == "cpu":
@@ -344,15 +381,15 @@ def main(argv=None):
         for repeat in range(1, args.repeats + 1):
             order = modes if repeat % 2 else reversed(modes)
             for mode in order:
-                row = trial(args, source, device, stage, mode, repeat)
+                row = trial(args, source, device, stage, mode, repeat, dataset.num_classes)
                 rows.append(row)
-                print(f"[{repeat}/{args.repeats}] {stage} {mode:16s} {row['ms_per_step']:9.3f} ms/step  "
+                print(f"[{repeat}/{args.repeats}] {stage} {mode:16s} {row['ms_per_step']:9.3f} ms/batch  "
                       f"{row['images_per_s']:9.2f} images/s", flush=True)
         del source  # release persistent workers or resident bank before the next stage
     summary = summarize(rows)
     for stage, modes in summary.items():
         for mode, result in modes.items():
-            print(f"{stage} {mode:16s} median {result['median_ms_per_step']:.3f} ms/step", flush=True)
+            print(f"{stage} {mode:16s} median {result['median_ms_per_step']:.3f} ms/batch", flush=True)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(dict(schema_version=2, config=config, trials=rows,

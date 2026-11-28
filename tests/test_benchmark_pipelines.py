@@ -1,10 +1,16 @@
 """Correctness checks for benchmark inputs and profiling, without speed thresholds."""
+from importlib.util import find_spec
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 import torch
 
+from benchmarks.flowers import FlowerPhotos
 from benchmarks.pipelines import on_demand
-from benchmarks.train import SyntheticImages, distribution, parse_args, source_for_stage
+from benchmarks.resnet import BasicBlock, Bottleneck
+from benchmarks.train import SyntheticImages, distribution, make_dataset, make_model, parse_args, source_for_stage
+from benchmarks.train import upload_compute_overlap_pct
 from prefetch_dataloader import DevicePrefetchDataLoader
 
 
@@ -33,6 +39,68 @@ class BenchmarkPipelineTests(unittest.TestCase):
         for stage in "ABCD":
             with self.subTest(stage=stage):
                 self.check_batches(stage, torch.device("cpu"))
+
+    @unittest.skipUnless(find_spec("PIL"), "optional Flowers dependencies unavailable")
+    def test_flowers_decodes_on_access_and_repeats_seeded_order(self):
+        from PIL import Image
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name in FlowerPhotos.classes:
+                (root / name).mkdir()
+                Image.new("L", (11, 5), 255).save(root / name / "one.jpg")
+            dataset = FlowerPhotos(root, size=13, image_size=8, seed=42)
+            same_order = FlowerPhotos(root, size=13, image_size=8, seed=42)
+            self.assertEqual(dataset.samples, same_order.samples)
+            self.assertEqual(len(dataset), 13)
+            self.assertEqual({dataset[i][1] for i in range(5)}, set(range(5)))
+            pixels, label = dataset[0]
+            self.assertEqual(tuple(pixels.shape), (3, 8, 8))
+            self.assertEqual(pixels.dtype, torch.float32)
+            self.assertTrue(torch.all(pixels == 1))
+            path, _ = dataset.samples[0]
+            self.assertEqual(path.parent.name, FlowerPhotos.classes[label])
+            Image.new("RGB", (5, 11), (0, 0, 0)).save(path)
+            pixels, repeated_label = dataset[5]
+            self.assertEqual(repeated_label, label)
+            self.assertTrue(torch.all(pixels == 0))
+
+    @unittest.skipUnless(find_spec("PIL"), "optional Flowers dependencies unavailable")
+    def test_prepared_flowers_cycle_matches_disk_batches(self):
+        from PIL import Image
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            for value, name in enumerate(FlowerPhotos.classes):
+                (root / name).mkdir()
+                Image.new("RGB", (5, 7), (value * 32, 0, 0)).save(root / name / "one.jpg")
+            args = parse_args(["--dataset", "flowers", "--flowers-root", folder, "--stages", "C", "D", "E",
+                               "--workers", "0", "--batch-size", "3", "--image-size", "8",
+                               "--resident-batches", "2", "--steps", "6", "--warmup-steps", "1"])
+            dataset, config = make_dataset(args)
+            self.assertEqual(config["cycle_batches"], 2)
+            cpu = torch.device("cpu")
+            reference = list(source_for_stage("E", args, dataset, cpu))
+            banks = [source_for_stage(stage, args, dataset, cpu) for stage in ("C", "D")]
+        # The fixture directory is gone. Only the already collated tensors remain.
+        for bank in banks:
+            self.assertEqual(len(bank.batches), 2)
+            self.assertEqual(len(bank), len(reference))
+            for batch, expected in zip(bank, reference):
+                self.assertTrue(all(torch.equal(a, b) for a, b in zip(batch, expected)))
+
+    def test_resnet_models_and_flowers_head(self):
+        self.assertEqual(parse_args([]).model, "resnet34")
+        for name, block, count, parameters in (
+            ("resnet18", BasicBlock, 8, 11_179_077),
+            ("resnet34", BasicBlock, 16, 21_287_237),
+            ("resnet50", Bottleneck, 16, 23_518_277),
+        ):
+            with self.subTest(model=name):
+                model = make_model(5, parse_args(["--model", name]).model)
+                self.assertEqual(sum(isinstance(layer, block) for layer in model.modules()), count)
+                self.assertEqual(model[-1].out_features, 5)
+                self.assertEqual(sum(p.numel() for p in model.parameters()), parameters)
 
     def test_threaded_samples_follow_batch_id_and_epoch(self):
         device = torch.device("cpu")
@@ -68,6 +136,12 @@ class BenchmarkPipelineTests(unittest.TestCase):
         self.assertEqual(set(distribution([3]).values()), {0.0, 3})
         stats = distribution(range(1, 101))
         self.assertEqual((stats["median"], stats["p95"], stats["p99"]), (50.5, 95, 99))
+
+    def test_upload_overlap_counts_other_batches_and_excludes_warmup(self):
+        rows = [dict(upload_start_ms=0, upload_end_ms=1, compute_start_ms=2, compute_end_ms=4),
+                dict(upload_start_ms=3, upload_end_ms=5, compute_start_ms=6, compute_end_ms=8)]
+        self.assertEqual(upload_compute_overlap_pct(rows), 50.0)
+        self.assertIsNone(upload_compute_overlap_pct(rows[:1]))
 
     def check_device_events(self, device):
         self.check_batches("C", device)

@@ -2,6 +2,7 @@
 import time
 
 import torch
+from torch.utils.data import default_collate
 
 from prefetch_dataloader._profiling import UploadSample, timing_event
 from prefetch_dataloader.util import upload_list_tensor
@@ -14,8 +15,7 @@ class BatchBank:
         self.steps = steps
         self.batches = []
         for offset in range(0, dataset.cycle_images, batch_size):
-            indices = torch.arange(offset, offset + batch_size) % len(dataset.labels)
-            batch = [dataset.images[indices], dataset.labels[indices]]
+            batch = default_collate([dataset[i] for i in range(offset, offset + batch_size)])
             if pinned:
                 batch = [tensor.pin_memory() for tensor in batch]
             elif device.type != "cpu":
