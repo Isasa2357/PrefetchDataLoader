@@ -6,6 +6,9 @@ readme = "README.md"
 requires-python = ">=3.10,<3.15"
 dependencies = ["torch>=2.10"]
 
+[project.optional-dependencies]
+test = ["numpy"]
+
 [build-system]
 requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
