@@ -200,81 +200,82 @@ uv pip install --torch-backend=auto -e ".[test]" "torch==2.10.0"
 
 ## パフォーマンステスト
 
-機能テスト（`run_tests.py`）とは独立した学習スループットの比較です。環境構築済みの状態で、リポジトリのルートから Windows / Linux 共通のコマンドを実行します。
+`run_benchmark.py` は構築済みの環境で測定を実行します。環境の選択規則は機能テストと共通です。以下はリポジトリ直下にある CUDA 環境での例です。ROCm は `--device cuda:0`、XPU は `--device xpu:0` で指定できます。
 
 ```sh
-python run_benchmark.py --output benchmark_results.json
+# 各段階のスループット。ウォームアップ後の500ステップを各条件5回測定
+python run_benchmark.py --venv .venv-cuda --stages A B C D E --include-blocking --warmup-steps 50 --steps 500 --repeats 5 --output benchmark-results/stages.json
+
+# CPU ロードを取り除いた D で転送と学習を診断
+python run_benchmark.py --venv .venv-cuda --stages D --profile --warmup-steps 50 --steps 500 --repeats 3 --output benchmark-results/pinned_profile.json
+
+# W8/P4 の取得遅延を時系列で調べる
+python run_benchmark.py --venv .venv-cuda --stages E --modes non_blocking on_demand threaded --workers 8 --cpu-prefetch 4 --profile --steps 500 --output benchmark-results/w8p4_profile.json
 ```
 
-仮想環境は `run_tests.py` と同じ規則（`--venv` > `UV_PROJECT_ENVIRONMENT` > `.venv`）で選択します。セットアップ、依存関係のインストール、同期は実行しません。GPU は利用可能な CUDA/ROCm、XPU の順に自動選択します。CPU のみで実行したい場合は `--device cpu` を指定してください（GPU 転送性能の評価にはなりません）。
+### 段階と転送方式
 
-### 比較条件
+| 段階 | タイマーに含める処理 | 比較できること |
+| --- | --- | --- |
+| A `cpu_loader` | 標準 DataLoader のバッチ取得。GPU 環境の既定値ではピン留めまで | モデルやデバイス転送を待たずに CPU 側が供給できるバッチ数 |
+| B `to`, `copy_` | 事前にピン留めした画像とラベルを同一 Stream 上で非同期転送 | 毎回の `Tensor.to()` と事前確保した宛先への `copy_()` の実効帯域。GiB/s は画像＋ラベルの総バイト数を最終転送完了までの実時間で割った値 |
+| C `gpu_resident` | GPU に常駐するバッチを順に使って学習 | ホストからの転送を除いた学習スループット |
+| D | 事前にピン留めしたバッチの転送と学習 | ワーカー、collate、Pin Memory Thread を通さず、転送方式だけを変更した効果 |
+| E（既定） | 標準 DataLoader からの供給、転送、学習 | パイプライン全体のスループット |
 
-| モード | CPUプリフェッチ | Pinned Memory（GPU使用時） | デバイス転送 |
-| --- | --- | --- | --- |
-| `non_blocking`（基準） | あり | あり | 学習 Stream 上で `to(non_blocking=True)` |
-| `device_prefetch` | あり | あり | Uploader Thread と専用 Stream で先行転送 |
-| `blocking`（オプション） | あり | あり | `to(non_blocking=False)` |
+D と E のうち、`blocking` は学習 Stream 上で同期転送、`non_blocking` は同じ Stream 上で非同期転送します。`on_demand` は学習スレッドでバッチ i の転送完了 Event への依存を設定し、専用 Stream に i+1 の転送を発行してから i を返します。E のこの方式では i+1 の CPU バッチ取得も学習スレッドが担います。`threaded` は既存の DevicePrefetchDataLoader（旧出力名 `device_prefetch`）を使用します。D は既定で全4方式、E は `blocking` を除く3方式です。`--include-blocking` で E に同期転送を追加し、`--modes` で D/E の比較対象を選択できます。
 
-標準 DataLoader に対しても複数ワーカー、CPU プリフェッチ、Pinned Memory を有効にし、非同期転送を使用する基準条件と比較します。同期転送との比較も追加する場合は `--include-blocking` を指定します。
+B の事前確保バッファは転送単体の試験専用です。学習を行う方式では各バッチの Tensor を保持でき、Forward / Backward 中に別のバッチで上書きすることはありません。
 
-### モデルとデータセット
+### 測定条件
 
-MobileNet 風の小規模な CNN（通常の畳み込み、3段の Depthwise Separable Convolution、Global Average Pooling、全結合層）を使用します。Cross Entropy Loss と SGD（学習率 0.01、momentum 0.9）で Forward、Backward、パラメータ更新まで実行します。AMP は使用しません。
+合成 RGB FP32 画像と固定ラベルを順番に使います。A/E は各サンプルを DataLoader で collate し、B/D は計測前に同じバッチ列をピン留めし、C は同じバッチ列をデバイスに配置します。`--resident-batches N` はこの共通のバッチ周期を最大 N 個に制限します。画像数がバッチサイズで割り切れないとき、完全な周期は `画像数 / gcd(画像数, バッチサイズ)` バッチになるため、常駐メモリを抑えたいときは上限を指定してください。既定値では128枚を32枚ずつ、4バッチで循環します。
 
-画像は RAM 上に事前生成した合成 RGB FP32 データ（128 枚の画像バンクを反復参照し、10 クラスの固定ラベルを付与）です。外部データセットのダウンロードや torchvision は不要です。各バッチは CPU DataLoader で通常どおり collate してから転送します。JPEG デコード・データ拡張・ディスク I/O の影響を抑えるための合成データであり、分類精度や実データセットでの学習速度を評価するものではありません。
+学習には小規模 CNN（3段の Depthwise Separable Convolution）、Cross Entropy Loss、SGD（学習率 0.01、momentum 0.9）を使用します。各試行で同じシードからモデルと optimizer を初期化し、Forward、Backward、パラメータ更新まで実行します。各段階の中で試行ごとに比較順を反転します。
 
-### デフォルト設定
-
-| パラメータ | デフォルト | CLI |
+| 設定 | 既定値 | CLI |
 | --- | ---: | --- |
-| 入力解像度 | 224×224 | `--image-size` |
-| バッチサイズ | 32 | `--batch-size` |
-| CPU ワーカー数 | 4 | `--workers` |
-| CPU プリフェッチ数（ワーカーごと） | 2 | `--cpu-prefetch` |
-| デバイスプリフェッチ枠数 | 4 | `--device-prefetch` |
-| Persistent Workers | 有効（workers > 0） | — |
-| Pinned Memory | 有効（GPU使用時） | `--no-pin-memory` で無効化 |
-| ウォームアップ | 20 step | `--warmup-steps` |
-| 計測 | 100 step | `--steps` |
-| 繰り返し | 各条件3回 | `--repeats` |
-| 画像バンクの枚数 | 128 | `--bank-size` |
-| メインプロセスの PyTorch CPU スレッド数 | 2 | `--cpu-threads` |
-| 乱数シード | 1234 | `--seed` |
+| 画像解像度・バッチサイズ | 224 × 224、32 | `--image-size`、`--batch-size` |
+| 画像バンク枚数 | 128 | `--bank-size` |
+| CPU ワーカー数・ワーカーあたりの先読み数 | 4、2 | `--workers`、`--cpu-prefetch` |
+| THREADED のデバイス先読み枠数 | 4 | `--device-prefetch` |
+| ウォームアップ・測定ステップ数 | 20、100 | `--warmup-steps`、`--steps` |
+| 試行回数 | 3 | `--repeats` |
+| メインプロセスの CPU スレッド数・シード | 2、1234 | `--cpu-threads`、`--seed` |
 
-1バッチの画像データ量は約18.375 MiB（ラベルを除く）です。Linux では多くのワーカー・先読み枠が /dev/shm の容量を消費します。共有メモリ不足やホストメモリ不足が発生する場合は、ワーカー数、先読み数、画像サイズ、画像バンクの枚数を減らしてください。
+A/E はワーカー数が正なら persistent workers と spawn を使います。`--no-pin-memory` は A/E の CPU DataLoader に適用されます。B/D の GPU 測定では常にピン留めします。`--device cpu` は全段階の動作確認に使えます。この場合は GPU 転送帯域・Event 時間・GPU メモリ量を出力しません。既定の画像データは約18.375 MiB/バッチです。Linux のマルチワーカーで共有メモリが足りない場合は、ワーカー数や先読み枠数を減らしてください。
 
-### 実行例
+### JSON の読み方
 
-```sh
-# CUDA を明示して比較（同期転送条件も追加）
-python run_benchmark.py --device cuda:0 --include-blocking --output benchmark_results.json
+`--output PATH` は設定、段階・方式別の集計（`summary[段階][方式]`）、試行（`trials`）を JSON に保存します（`schema_version=2`）。通常の速度比較には `profiled=false` の試行を使います。`ms_per_step` はウォームアップ後から最終 Stream 同期までの実時間を測定ステップ数で割った値です。起動とエポック終了処理は計測外です。測定開始時は学習 Stream を同期し、先読み済みのバッチは引き継ぎます。実効速度は段階内の試行中央値で比較します。
 
-# ワーカー数とデバイス先読み数を変更して計測
-python run_benchmark.py --workers 8 --cpu-prefetch 3 --device-prefetch 8 --steps 300 --repeats 5 --output benchmark_w8_p8.json
+`iterations` は測定ステップ順の時系列です。`step` は測定開始から、`data_id` はウォームアップを含むバッチ列の先頭から、それぞれ 0 を起点に数えます。`host_next_ms` は利用側の `next()`、`host_iteration_ms` はバッチ要求からそのステップの CPU 処理・命令発行終了までの実時間です。GPU の非同期処理はその後も続きます。`statistics` は各指標の平均・中央値・母標準偏差・P95・P99 を持ちます。パーセンタイルには nearest-rank 法を使います。
 
-# XPU 用の構築済み環境を指定
-python run_benchmark.py --venv .venv-xpu --device xpu:0
+#### `--profile` で追加する指標
 
-# CPU で短時間の動作確認
-python run_benchmark.py --device cpu --workers 2 --image-size 32 --batch-size 2 --warmup-steps 2 --steps 4 --repeats 2
-```
+| 指標 | 読み方 |
+| --- | --- |
+| `cpu_load_ms` | THREADED の Uploader または ON_DEMAND の学習スレッドで、元のバッチの `next()` に費やした時間。D では準備済みバッチの取得時間 |
+| `upload_submit_ms` / `upload_gpu_ms` | CPU の転送 API 呼び出し時間 / 転送 Stream 上で画像とラベルの転送を挟んだ Event 間隔。同期コピーの CPU 時間には待機も含む |
+| `free_slot_wait_ms` / `ready_slot_wait_ms` | THREADED の空きスロット待ち / 利用側のキュー取得にかかった時間 |
+| `ready_queue_size` / `queue_empty_rate` | THREADED の要求直前に観測した、転送命令発行済みの未取得バッチ数（終端通知を除く） / 空なら1、その他は0。試行全体の平均が空キュー観測率 |
+| `compute_gpu_ms` / `compute_gap_gpu_ms` | 学習 Stream 上で学習処理を挟んだ Event 間隔 / 直前の測定ステップの学習終了から今回の学習開始までの間隔 |
+| `upload_start_ms`, `upload_end_ms`, `compute_start_ms`, `compute_end_ms` | 試行共通の GPU Event を原点とする時刻。前後のバッチを含めて転送区間と学習区間の重なりを追跡できる |
+| `peak_allocated_memory` / `peak_reserved_memory` | ウォームアップ直後にピーク統計をリセットして得た、試行単位の Tensor 確保量 / Allocator 予約量のピーク（バイト）。開始時に生存するモデルやバッチも含む |
 
-### 測定方法と出力
+キューの観測後、取得するまでに Uploader が新しいバッチを投入することがあります。キューに入る時点で発行済みの転送は、専用 Stream 上で実行待ちの場合があります。Event の経過時間は測定区間の同期後にまとめて読み取ります。学習 Stream の区間やその間の空白には、転送、他の Stream の活動、CPU からの命令待ちが含まれ得ます。GPU 全体のアイドル率や個々のカーネルの稼働時間を知るには、デバイストレースを参照してください。[PyTorch の Event API](https://docs.pytorch.org/docs/stable/generated/torch.Event.html)
 
-各試行でモデルと optimizer を初期化し直し、同じ乱数シードと同じデータ順序を使います。CPU DataLoader は共通で、ワーカーを再利用します。試行の実行順は反復ごとに反転させます。
+### Windows / CUDA での測定例
 
-ウォームアップ後に現在の演算 Stream を同期し、所定ステップの学習を計測します。最後に演算 Stream を同期して、必要なデータ転送と学習演算の完了を待った時刻までを含めます。各ステップでの同期や loss.item() は行わず、ワーカー起動、モデル生成、ウォームアップ、エポック終端処理を計測区間から除外します。
+Windows 11、RTX 5060 Laptop GPU、PyTorch 2.15.0+cu132 で、上記の500ステップ・5試行のコマンドを実行しました。下表はプロファイル無効時の ms/step の試行中央値です。E は4ワーカー、CPU 先読み2、デバイス先読み4です。
 
-出力項目：
+| 段階 | BLOCKING | NON_BLOCKING | ON_DEMAND | THREADED |
+| --- | ---: | ---: | ---: | ---: |
+| D（ピン留め済みバッチ） | 5.666 | 5.380 | 4.053 | 4.052 |
+| E（CPU DataLoader を含む） | 8.573 | 8.614 | 8.659 | 8.746 |
 
-- `ms_per_step`：計測区間の実時間 / ステップ数
-- `images_per_s`：画像処理スループット
-- `host_next_mean_ms` / `host_next_p95_ms`：CPU スレッドから見たバッチ取得時間の平均 / 95 パーセンタイル
-- `host_copy_submit_mean_ms`：基準条件での CPU 側転送呼び出し時間（JSON に記録）
-- `speedup_vs_non_blocking`：基準条件の試行時間中央値 / 比較条件の試行時間中央値
-- `time_reduction_pct`：基準条件に対する処理時間の短縮率（負の場合は遅延）
+D の THREADED は NON_BLOCKING より24.7%短く、GPU 常駐の C（3.910 ms/step）に近づきました。B の実効帯域は `to()`、事前確保した宛先への `copy_()` ともに13.33 GiB/s でした。A の CPU バッチ供給単体で7.603 ms/step を要し、E では D で得られた時間短縮が現れませんでした。
 
-条件ごとの試行時間の中央値、最小値、最大値とスループットをまとめます。`--output PATH` を指定すると、実行設定、デバイス、全試行の計測値および集計結果を JSON に保存します。
+別の診断では、8ワーカー、CPU 先読み4、ウォームアップ50、300ステップ × 3試行で D/E の `non_blocking on_demand threaded` を `--profile` 付きで測定しました。E の THREADED のキュー取得待ち P95 は31.27 ms、Uploader の CPU バッチ取得 P95 は46.40 ms、転送 Event 区間の P95 は1.44 ms でした（各試行の P95 の中央値）。キュー取得待ちが20 ms 以上だった110件すべてで、同じバッチの CPU 取得も20 ms 以上でした。今回の長い待ちは CPU バッチの供給段階まで絞れます。ワーカー、collate、ピン留めの内訳はこの測定範囲外です。
 
-CPU 側のバッチ取得時間は GPU のアイドル時間や DMA 転送時間を直接表すものではありません。実際の転送と演算の重複は PyTorch Profiler や Nsight Systems 等で別途観測してください。CPU 側のデータ供給がボトルネックになっていないことは保証されないため、必要に応じてワーカー数を変更して比較してください。
+同じ300ステップ × 3試行でプロファイルを無効にすると、W8/P4 の E は NON_BLOCKING が8.576、THREADED が8.939 ms/step でした。一方、この RAM 上の合成データを `--workers 0` で供給すると A は1.721 ms/step になり、E の THREADED は3試行とも NON_BLOCKING より短くなりました。中央値は NON_BLOCKING が6.426、ON_DEMAND が5.774、THREADED が4.043 ms/step です。ディスク読み込みや画像のデコードを行うデータセットでは、ワーカー数と CPU 供給時間の関係を改めて測定してください。

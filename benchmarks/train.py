@@ -13,13 +13,18 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset
 
 from prefetch_dataloader import DevicePrefetchDataLoader
+from prefetch_dataloader._profiling import UploadSample, timing_event
+from prefetch_dataloader.util import empty_like_list_tensor
+
+from .pipelines import BatchBank, on_demand, transfer
 
 
 class SyntheticImages(Dataset):
     """A deterministic, RAM-resident image bank; no disk I/O or decoding."""
 
-    def __init__(self, size: int, bank_size: int, image_size: int, seed: int):
+    def __init__(self, size: int, bank_size: int, image_size: int, seed: int, cycle_images: int):
         self.size = size
+        self.cycle_images = cycle_images
         generator = torch.Generator().manual_seed(seed)
         self.images = torch.rand(bank_size, 3, image_size, image_size, generator=generator)
         self.labels = torch.randint(0, 10, (bank_size,), generator=generator)
@@ -28,7 +33,7 @@ class SyntheticImages(Dataset):
         return self.size
 
     def __getitem__(self, index):
-        index %= len(self.labels)
+        index = index % self.cycle_images % len(self.labels)
         return self.images[index], self.labels[index]
 
 
@@ -82,7 +87,17 @@ def parse_args(argv=None):
     p.add_argument("--no-pin-memory", action="store_true")
     p.add_argument("--include-blocking", action="store_true", help="also test blocking copies")
     p.add_argument("--output", type=Path, help="write configuration and results as JSON")
-    return p.parse_args(argv)
+    p.add_argument("--stages", nargs="+", type=str.upper, choices=list("ABCDE"), default=["E"])
+    p.add_argument("--modes", nargs="+", type=str.lower,
+                   choices=["blocking", "non_blocking", "on_demand", "threaded"],
+                   help="transfer strategies for D and E (C always runs gpu_resident)")
+    p.add_argument("--resident-batches", type=positive,
+                   help="limit distinct batches in the common data cycle across all stages")
+    p.add_argument("--profile", action="store_true", help="record diagnostic events and queue samples")
+    args = p.parse_args(argv)
+    if args.modes and args.include_blocking and "blocking" not in args.modes:
+        p.error("--include-blocking conflicts with --modes without blocking")
+    return args
 
 
 def choose_device(name: str) -> torch.device:
@@ -118,138 +133,230 @@ def make_loader(args, dataset, device):
     return DataLoader(dataset, **options)
 
 
-def percentile95(values):
-    return sorted(values)[math.ceil(0.95 * len(values)) - 1]
+def distribution(values):
+    ordered = sorted(values)
+    return dict(mean=statistics.fmean(ordered), median=statistics.median(ordered),
+                stddev=statistics.pstdev(ordered), p95=ordered[math.ceil(.95 * len(ordered)) - 1],
+                p99=ordered[math.ceil(.99 * len(ordered)) - 1])
 
 
-def trial(args, base, device, mode, repeat):
-    torch.manual_seed(args.seed)
-    model = make_model().to(device).train()
-    optimizer = torch.optim.SGD(model.parameters(), lr=0.01, momentum=0.9)
-    criterion = nn.CrossEntropyLoss()
-    backend = torch.get_device_module(device) if device.type != "cpu" else None
-    compute_stream = backend.current_stream(device) if backend is not None else None
-    wrapper = DevicePrefetchDataLoader(base, args.device_prefetch, device) if mode == "device_prefetch" else None
-    loader = wrapper if wrapper is not None else base
-    fetch_ms = []
-    transfer_submit_ms = []
+def stage_modes(stage, args):
+    if stage == "A":
+        return ["cpu_loader"]
+    if stage == "B":
+        return ["to", "copy_"]
+    if stage == "C":
+        return ["gpu_resident"]
+    if args.modes:
+        return list(dict.fromkeys(args.modes))
+    modes = ["non_blocking", "on_demand", "threaded"]
+    if stage == "D" or args.include_blocking:
+        modes.insert(0, "blocking")
+    return modes
 
-    def step(iterator, measured=False):
-        start = time.perf_counter()
-        images, labels = next(iterator)
-        fetched = time.perf_counter()
-        if wrapper is None:
-            images = images.to(device, non_blocking=mode == "non_blocking")
-            labels = labels.to(device, non_blocking=mode == "non_blocking")
-        transferred = time.perf_counter()
-        optimizer.zero_grad(set_to_none=True)
-        loss = criterion(model(images), labels)
-        loss.backward()
-        optimizer.step()
-        if measured:
-            fetch_ms.append((fetched - start) * 1000)
-            if wrapper is None:
-                transfer_submit_ms.append((transferred - fetched) * 1000)
-        return loss.detach()
 
+def trial(args, source, device, stage, mode, repeat):
+    training = stage in "CDE"
+    accelerator = stage != "A" and device.type != "cpu"
+    stream = torch.accelerator.current_stream(device) if accelerator else None
+    memory = torch.accelerator.memory
+    if accelerator and args.profile:
+        memory.empty_cache()
+    if training:
+        torch.manual_seed(args.seed)
+        model = make_model().to(device).train()
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.01, momentum=0.9)
+        criterion = nn.CrossEntropyLoss()
+    buffers = empty_like_list_tensor(source.batches[0], device) if mode == "copy_" else None
+    direct_copy = mode in ("to", "copy_", "non_blocking", "blocking")
+    profile = {} if args.profile else None
+    wrapper = None
+    if mode == "threaded":
+        wrapper = DevicePrefetchDataLoader(source, args.device_prefetch, device)
+        wrapper._profile = profile
+        loader = wrapper
+    elif mode == "on_demand":
+        loader = on_demand(source, device, stream, profile)
+    else:
+        loader = source
+
+    iterations = []
+    compute_events = []
+    peak = {}
+    loss = None
+    origin = timing_event(stream) if args.profile and stream is not None else None
     try:
         iterator = iter(loader)
-        for _ in range(args.warmup_steps):
-            step(iterator)
-        # Exclude startup/warmup. No per-step synchronization or scalar reads.
-        if compute_stream is not None:
-            compute_stream.synchronize()
-        start = time.perf_counter()
-        for _ in range(args.steps):
-            loss = step(iterator, measured=True)
-        # Wait for all measured training work (including dependencies on copies).
-        if compute_stream is not None:
-            compute_stream.synchronize()
-        elapsed = time.perf_counter() - start
-        final_loss = loss.item()
-        if not math.isfinite(final_loss):
+        for index in range(args.warmup_steps + args.steps):
+            measured = index >= args.warmup_steps
+            if index == args.warmup_steps:
+                if stream is not None:
+                    stream.synchronize()
+                    if args.profile:
+                        memory.reset_peak_memory_stats(device)
+                started = time.perf_counter()
+
+            before = time.perf_counter()
+            batch = next(iterator)
+            fetched = time.perf_counter()
+            if direct_copy:
+                sample = UploadSample() if args.profile else None
+                if args.profile:
+                    profile[index] = sample
+                batch = transfer(batch, device, mode != "blocking", stream, sample, buffers)
+                copied = time.perf_counter()
+            if training:
+                timed_compute = args.profile and stream is not None
+                if timed_compute:
+                    compute_start = timing_event(stream)
+                optimizer.zero_grad(set_to_none=True)
+                loss = criterion(model(batch[0]), batch[1])
+                loss.backward()
+                optimizer.step()
+                if timed_compute:
+                    compute_end = timing_event(stream)
+                    if measured:
+                        compute_events.append((compute_start, compute_end))
+
+            if measured:
+                row = dict(step=index - args.warmup_steps, data_id=index,
+                           host_next_ms=(fetched - before) * 1000,
+                           host_iteration_ms=(time.perf_counter() - before) * 1000)
+                if direct_copy:
+                    row["host_copy_submit_ms"] = (copied - fetched) * 1000
+                iterations.append(row)
+        if stream is not None:
+            # Includes all transfer dependencies of the measured batches.
+            stream.synchronize()
+        elapsed = time.perf_counter() - started
+        if accelerator and args.profile:
+            peak = dict(peak_allocated_memory=memory.max_memory_allocated(device),
+                        peak_reserved_memory=memory.max_memory_reserved(device))
+        final_loss = loss.detach().item() if training else None
+        if training and not math.isfinite(final_loss):
             raise RuntimeError(f"Non-finite training loss in {mode}")
-        # End-of-epoch bookkeeping is deliberately outside the timed section.
-        try:
-            next(iterator)
-        except StopIteration:
-            pass
-        else:
+        if next(iterator, None) is not None:
             raise RuntimeError("Unexpected extra batch")
     finally:
         if wrapper is not None:
             wrapper.close()
-        if backend is not None:
-            backend.synchronize(device)
+        if accelerator:
+            torch.get_device_module(device).synchronize(device)
 
-    return dict(repeat=repeat, mode=mode, elapsed_s=elapsed,
-                ms_per_step=elapsed * 1000 / args.steps,
-                images_per_s=args.steps * args.batch_size / elapsed,
-                host_next_mean_ms=statistics.mean(fetch_ms), host_next_p95_ms=percentile95(fetch_ms),
-                host_copy_submit_mean_ms=statistics.mean(transfer_submit_ms) if transfer_submit_ms else None,
-                final_loss=final_loss)
+    for row in iterations:
+        if profile is not None and row["data_id"] in profile:
+            sample = profile[row["data_id"]]
+            row.update(sample.metrics())
+            if sample.start is not None:
+                row["upload_start_ms"] = origin.elapsed_time(sample.start)
+                row["upload_end_ms"] = origin.elapsed_time(sample.end)
+        if compute_events:
+            step = row["step"]
+            begin, end = compute_events[step]
+            row["compute_start_ms"] = origin.elapsed_time(begin)
+            row["compute_end_ms"] = origin.elapsed_time(end)
+            row["compute_gpu_ms"] = begin.elapsed_time(end)
+            if step:
+                row["compute_gap_gpu_ms"] = compute_events[step - 1][1].elapsed_time(begin)
 
-
-def summarize(rows, modes):
-    baseline = statistics.median(r["ms_per_step"] for r in rows if r["mode"] == "non_blocking")
-    result = {}
-    for mode in modes:
-        trials = [r for r in rows if r["mode"] == mode]
-        times = [r["ms_per_step"] for r in trials]
-        median = statistics.median(times)
-        result[mode] = dict(median_ms_per_step=median,
-                            min_ms_per_step=min(times), max_ms_per_step=max(times),
-                            median_images_per_s=statistics.median(r["images_per_s"] for r in trials),
-                            speedup_vs_non_blocking=baseline / median,
-                            time_reduction_pct=100 * (1 - median / baseline),
-                            median_host_next_mean_ms=statistics.median(r["host_next_mean_ms"] for r in trials))
+    coordinates = {"step", "data_id", "upload_start_ms", "upload_end_ms",
+                   "compute_start_ms", "compute_end_ms"}
+    keys = set().union(*(row.keys() for row in iterations)) - coordinates
+    stats = {key: distribution([row[key] for row in iterations if key in row])
+             for key in sorted(keys)}
+    result = dict(stage=stage, mode=mode, repeat=repeat, profiled=args.profile,
+                  elapsed_s=elapsed, ms_per_step=elapsed * 1000 / args.steps,
+                  images_per_s=args.steps * args.batch_size / elapsed,
+                  host_next_mean_ms=stats["host_next_ms"]["mean"],
+                  host_next_p95_ms=stats["host_next_ms"]["p95"],
+                  host_copy_submit_mean_ms=stats.get("host_copy_submit_ms", {}).get("mean"),
+                  iterations=iterations, statistics=stats, final_loss=final_loss, **peak)
+    if "queue_empty_rate" in stats:
+        result["queue_empty_rate"] = stats["queue_empty_rate"]["mean"]
+    if stage == "B" and accelerator:
+        nbytes = sum(t.numel() * t.element_size() for t in source.batches[0])
+        result["effective_gib_per_s"] = nbytes * args.steps / elapsed / 2**30
     return result
+
+
+def summarize(rows):
+    summary = {}
+    for stage in dict.fromkeys(row["stage"] for row in rows):
+        stage_rows = [row for row in rows if row["stage"] == stage]
+        baselines = [r["ms_per_step"] for r in stage_rows if r["mode"] == "non_blocking"]
+        summary[stage] = {}
+        for mode in dict.fromkeys(row["mode"] for row in stage_rows):
+            trials = [r for r in stage_rows if r["mode"] == mode]
+            times = [r["ms_per_step"] for r in trials]
+            dist = distribution(times)
+            entry = dict(ms_per_step=dist, median_ms_per_step=dist["median"],
+                         min_ms_per_step=min(times), max_ms_per_step=max(times),
+                         median_images_per_s=statistics.median(r["images_per_s"] for r in trials))
+            if baselines:
+                baseline = statistics.median(baselines)
+                entry.update(speedup_vs_non_blocking=baseline / dist["median"],
+                             time_reduction_pct=100 * (1 - dist["median"] / baseline))
+            if "effective_gib_per_s" in trials[0]:
+                entry["median_effective_gib_per_s"] = statistics.median(r["effective_gib_per_s"] for r in trials)
+            summary[stage][mode] = entry
+    return summary
+
+
+def source_for_stage(stage, args, dataset, device):
+    if stage in "AE":
+        return make_loader(args, dataset, device)
+    return BatchBank(dataset, args.batch_size, device if stage == "C" else torch.device("cpu"),
+                     args.warmup_steps + args.steps, pinned=stage in "BD" and device.type != "cpu")
 
 
 def main(argv=None):
     args = parse_args(argv)
     device = choose_device(args.device)
     torch.set_num_threads(args.cpu_threads)
-    # Explicit device selection also controls the accelerator used for pinning.
     if device.type != "cpu":
         torch.get_device_module(device).set_device(device)
-    total_images = (args.warmup_steps + args.steps) * args.batch_size
-    dataset = SyntheticImages(total_images, min(args.bank_size, total_images), args.image_size, args.seed)
-    base = make_loader(args, dataset, device)
-    modes = ["non_blocking", "device_prefetch"]
-    if args.include_blocking:
-        modes.insert(0, "blocking")
+    steps = args.warmup_steps + args.steps
+    bank_size = min(args.bank_size, steps * args.batch_size)
+    # Smallest whole-batch period preserving the original sample order.
+    cycle = min(steps, bank_size // math.gcd(bank_size, args.batch_size))
+    if args.resident_batches is not None:
+        cycle = min(cycle, args.resident_batches)
+    cycle_images = cycle * args.batch_size
+    dataset = SyntheticImages(steps * args.batch_size, min(bank_size, cycle_images),
+                              args.image_size, args.seed, cycle_images)
     config = vars(args).copy()
-    config["output"] = str(args.output) if args.output else None
-    config.update(resolved_device=str(device), torch_version=str(torch.__version__),
+    config.update(output=str(args.output) if args.output else None,
+                  resolved_device=str(device), torch_version=str(torch.__version__),
                   cuda_version=torch.version.cuda, hip_version=torch.version.hip,
                   device_name=torch.get_device_module(device).get_device_name(device) if device.type != "cpu" else platform.processor(),
                   platform=platform.platform(), logical_cpus=os.cpu_count(),
-                  pin_memory=base.pin_memory, model="small depthwise-separable CNN",
-                  dataset="synthetic RGB FP32, RAM-resident image bank", actual_bank_size=len(dataset.labels),
+                  loader_pin_memory=device.type != "cpu" and not args.no_pin_memory,
+                  bank_pinned=device.type != "cpu", cycle_batches=cycle,
+                  model="small depthwise-separable CNN", actual_bank_size=len(dataset.labels),
                   batch_mib=args.batch_size * (3 * args.image_size**2 * 4 + 8) / 2**20)
     print(json.dumps(config, indent=2), flush=True)
     if device.type == "cpu":
         print("CPU smoke test: results do not measure accelerator transfer overlap.", flush=True)
     rows = []
-    for repeat in range(1, args.repeats + 1):
-        # Reverse order on alternate repetitions to reduce systematic order bias.
-        order = modes if repeat % 2 else list(reversed(modes))
-        for mode in order:
-            row = trial(args, base, device, mode, repeat)
-            rows.append(row)
-            print(f"[{repeat}/{args.repeats}] {mode:16s} {row['ms_per_step']:9.3f} ms/step  "
-                  f"{row['images_per_s']:9.2f} images/s  host next mean/p95 "
-                  f"{row['host_next_mean_ms']:.3f}/{row['host_next_p95_ms']:.3f} ms", flush=True)
-    summary = summarize(rows, modes)
-    print("\nMedian across trials (baseline: standard DataLoader + non_blocking=True)")
-    for mode, row in summary.items():
-        print(f"{mode:16s} {row['median_ms_per_step']:9.3f} ms/step  "
-              f"{row['median_images_per_s']:9.2f} images/s  {row['speedup_vs_non_blocking']:.3f}x  "
-              f"time reduction {row['time_reduction_pct']:+.2f}%")
+    for stage in dict.fromkeys(args.stages):
+        source = source_for_stage(stage, args, dataset, device)
+        modes = stage_modes(stage, args)
+        for repeat in range(1, args.repeats + 1):
+            order = modes if repeat % 2 else reversed(modes)
+            for mode in order:
+                row = trial(args, source, device, stage, mode, repeat)
+                rows.append(row)
+                print(f"[{repeat}/{args.repeats}] {stage} {mode:16s} {row['ms_per_step']:9.3f} ms/step  "
+                      f"{row['images_per_s']:9.2f} images/s", flush=True)
+        del source  # release persistent workers or resident bank before the next stage
+    summary = summarize(rows)
+    for stage, modes in summary.items():
+        for mode, result in modes.items():
+            print(f"{stage} {mode:16s} median {result['median_ms_per_step']:.3f} ms/step", flush=True)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps(dict(config=config, trials=rows, summary=summary), indent=2) + "\n", encoding="utf-8")
+        args.output.write_text(json.dumps(dict(schema_version=2, config=config, trials=rows,
+                                               summary=summary), indent=2, allow_nan=False) + "\n", encoding="utf-8")
         print(f"Results: {args.output.resolve()}")
     return 0
 
