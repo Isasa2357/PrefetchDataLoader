@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Threaded device prefetching for PyTorch DataLoader"
 readme = "README.md"
 requires-python = ">=3.10,<3.15"
-dependencies = ["torch>=2.10,<2.11"]
+dependencies = ["torch>=2.10"]
 
 [build-system]
 requires = ["setuptools>=77"]
@@ -13,40 +13,9 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools.packages.find]
 where = ["src"]
 
-# Select one PyTorch build for the local test environment.
-[dependency-groups]
-cpu = ["torch==2.10.0"]
-cu128 = ["torch==2.10.0"]
-xpu = ["torch==2.10.0", "triton-xpu==3.6.0"]
-
 [tool.uv]
 required-version = ">=0.10.0"
-default-groups = ["cpu"]
-environments = [
-    "sys_platform == 'win32' and platform_machine == 'AMD64'",
-    "sys_platform == 'linux' and platform_machine == 'x86_64'",
-]
-conflicts = [[{ group = "cpu" }, { group = "cu128" }, { group = "xpu" }]]
 
-[tool.uv.sources]
-torch = [
-    { index = "pytorch-cpu", group = "cpu" },
-    { index = "pytorch-cu128", group = "cu128" },
-    { index = "pytorch-xpu", group = "xpu" },
-]
-triton-xpu = { index = "pytorch-xpu", group = "xpu" }
-
-[[tool.uv.index]]
-name = "pytorch-cpu"
-url = "https://download.pytorch.org/whl/cpu"
-explicit = true
-
-[[tool.uv.index]]
-name = "pytorch-cu128"
-url = "https://download.pytorch.org/whl/cu128"
-explicit = true
-
-[[tool.uv.index]]
-name = "pytorch-xpu"
-url = "https://download.pytorch.org/whl/xpu"
-explicit = true
+# Only uv pip commands honor this setting.
+[tool.uv.pip]
+torch-backend = "auto"
