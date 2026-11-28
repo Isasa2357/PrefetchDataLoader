@@ -39,7 +39,7 @@ class EnvironmentTests(unittest.TestCase):
 
     def install_command(self, python, backend="auto"):
         return ["uv", "pip", "install", "--python", str(python),
-                f"--torch-backend={backend}", "-e", str(self.root)]
+                f"--torch-backend={backend}", "-e", f"{self.root}[test]"]
 
     def test_platform_paths(self):
         venv = Path("env")

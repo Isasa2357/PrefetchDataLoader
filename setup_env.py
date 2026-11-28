@@ -52,7 +52,7 @@ def main(argv: list[str] | None = None) -> int:
         # Normal pip-style install keeps compatible installed packages, unlike sync.
         # A different backend requires a new environment or explicit recreation.
         _run([uv, "pip", "install", "--python", str(venv_python(venv)),
-              f"--torch-backend={args.torch_backend}", "-e", str(ROOT)])
+              f"--torch-backend={args.torch_backend}", "-e", f"{ROOT}[test]"])
         print(f"Environment ready: {venv}", flush=True)
     except subprocess.CalledProcessError as exc:
         return exc.returncode if exc.returncode > 0 else 1

@@ -90,9 +90,9 @@ uv run --no-project --python 3.13 setup_env.py
 
 - 対象の仮想環境がない場合は、`.python-version` の Python（デフォルトは 3.13）を使用して作成します。
 - 対象の仮想環境が既にある場合は、削除・再作成せず、その環境の Python を再利用します。
-- `uv pip install --torch-backend=auto -e .` に相当する処理を、対象環境の Python を明示して実行します。ライブラリ本体は editable install でインストールします。互換性のある既存パッケージは通常そのまま利用されますが、依存条件を満たさない場合は更新されることがあります。
+- `uv pip install --torch-backend=auto -e ".[test]"` に相当する処理を、対象環境の Python を明示して実行します。ライブラリ本体は editable install でインストールし、PyTorch の NumPy 初期化警告を防ぐため、テスト用の追加依存関係として NumPy もインストールします。ライブラリ本体の必須依存関係には NumPy を追加していません。互換性のある既存パッケージは通常そのまま利用されますが、依存条件を満たさない場合は更新されることがあります。
 
-`uv sync` や強制的な再インストールは行いません。既存の仮想環境があれば、同じセットアップコマンドを再実行できます。
+`uv sync` や強制的な再インストールは行いません。既存の仮想環境があれば、同じセットアップコマンドを再実行できます。NumPy だけを追加する場合は、対象環境を指定して `uv pip install --python .venv-cuda numpy` のように実行してください。
 
 ### 2. テストの実行
 
@@ -169,7 +169,7 @@ python setup_env.py --recreate
 
 ```sh
 uv venv --python 3.13
-uv pip install --torch-backend=auto -e .
+uv pip install --torch-backend=auto -e ".[test]"
 ```
 
 テストは別に実行します。
@@ -191,7 +191,7 @@ uv run --no-sync python -c "import torch; print('PyTorch:', torch.__version__); 
 PyTorch の依存条件は 2.10 以降です。CUDA のバージョンは固定していません。過去のテスト環境は Python 3.13 / PyTorch 2.10.0 です。特定の版で再現する場合は、対応するインデックスにその版が存在することを確認し、新規環境で例えば次を実行してください。
 
 ```sh
-uv pip install --torch-backend=auto -e . "torch==2.10.0"
+uv pip install --torch-backend=auto -e ".[test]" "torch==2.10.0"
 ```
 
 バックエンドによって配布されるビルドが異なるため、この環境構築方法では `uv.lock` の生成・更新は行いません。実験時は使用した PyTorch のバージョンとバックエンドを記録してください。
