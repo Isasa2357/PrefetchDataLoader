@@ -1,0 +1,14 @@
+# uv / Python environments
+.venv/
+.venv-*/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+# Package build output
+build/
+dist/
+*.egg-info/

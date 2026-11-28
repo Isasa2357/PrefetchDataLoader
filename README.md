@@ -5,8 +5,8 @@ target device before the training loop requests them.
 
 ## Usage
 
-Requires Python 3.10+ and PyTorch with the unified Stream/Event and
-accelerator APIs (CPU tests run with PyTorch 2.10).
+Requires Python 3.10–3.14 and PyTorch 2.10 (unified Stream/Event and
+accelerator APIs). For a local test environment, see the uv setup below.
 
 ```python
 import torch
@@ -77,8 +77,60 @@ with DevicePrefetchDataLoader(base_loader, 4, device) as loader:
 
 ## Tests
 
+The uv test configuration targets 64-bit Windows (x86-64) and Linux
+(x86-64). Install uv 0.10.0 or later from the
+[official installation guide](https://docs.astral.sh/uv/getting-started/installation/).
+
+Python 3.13 is selected by `.python-version`. PyTorch 2.10.0 is pinned
+in the test dependency groups. The package under `src/` is installed in
+editable mode by uv; no PYTHONPATH setting is needed.
+
+### CPU (default)
+
+From the repository root:
+
 ```sh
-python -m unittest discover -s tests -v
+uv sync
+uv run python -m unittest discover -s tests -v
 ```
 
-CUDA/ROCm and XPU tests are automatically skipped if unavailable.
+The first sync creates `.venv` and `uv.lock`. The CPU-only PyTorch
+wheel is selected by default. No GPU or CUDA toolkit is required.
+
+### NVIDIA CUDA 12.8
+
+With a compatible NVIDIA driver:
+
+```sh
+uv sync --no-default-groups --group cu128
+uv run --no-default-groups --group cu128 python -m unittest discover -s tests -v
+```
+
+Check the selected PyTorch build and device availability:
+
+```sh
+uv run --no-default-groups --group cu128 python -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available())"
+```
+
+### Intel XPU
+
+With a supported Intel GPU and driver:
+
+```sh
+uv sync --no-default-groups --group xpu
+uv run --no-default-groups --group xpu python -m unittest discover -s tests -v
+```
+
+The groups `cpu`, `cu128`, and `xpu` are mutually exclusive. Use the
+same group flags with both `uv sync` and `uv run`; running uv without
+flags again selects CPU. To keep a separate environment, set
+`UV_PROJECT_ENVIRONMENT` to a different environment path.
+
+CUDA/ROCm and XPU tests are automatically skipped if the respective device
+is unavailable. A ROCm-specific environment is not configured here.
+`unittest` is part of Python's standard library, so no additional test
+runner is needed.
+
+After a successful first sync, commit the generated `uv.lock` to pin
+transitive dependencies as well. Subsequent runs can use `uv sync --locked`
+and `uv run --locked` with the same group flags.
