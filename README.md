@@ -2,6 +2,20 @@
 
 `DevicePrefetchDataLoader` は、PyTorch で現在のバッチを学習している間に、次のバッチを CPU から GPU に転送します。ベンチマークでは、通常の非同期転送と比べて1バッチあたりの学習時間がどれだけ短くなるかを測ります。
 
+## 使い方
+
+画像とラベルを返す既存の `dataset` を使う例です。`prefetch_size=4` で最大4バッチを先読みします。ループで受け取る画像とラベルは指定した GPU 上にあるので、そのまま学習に使えます。
+
+```python
+from torch.utils.data import DataLoader
+from prefetch_dataloader import DevicePrefetchDataLoader
+
+base_loader = DataLoader(dataset, batch_size=32, pin_memory=True)
+with DevicePrefetchDataLoader(base_loader, prefetch_size=4, device="cuda:0") as loader:
+    for images, labels in loader:
+        train_step(images, labels)
+```
+
 ## 環境作成
 
 Python 3.10 以上と uv 0.10 以上を用意し、リポジトリのルートで実行します。既存の `.venv-cuda` があれば再利用します。
