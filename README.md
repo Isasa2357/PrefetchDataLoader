@@ -197,3 +197,84 @@ uv pip install --torch-backend=auto -e . "torch==2.10.0"
 バックエンドによって配布されるビルドが異なるため、この環境構築方法では `uv.lock` の生成・更新は行いません。実験時は使用した PyTorch のバージョンとバックエンドを記録してください。
 
 参考：[uv の PyTorch 連携ガイド](https://docs.astral.sh/uv/guides/integration/pytorch/#automatic-backend-selection)
+
+## パフォーマンステスト
+
+機能テスト（`run_tests.py`）とは独立した学習スループットの比較です。環境構築済みの状態で、リポジトリのルートから Windows / Linux 共通のコマンドを実行します。
+
+```sh
+python run_benchmark.py --output benchmark_results.json
+```
+
+仮想環境は `run_tests.py` と同じ規則（`--venv` > `UV_PROJECT_ENVIRONMENT` > `.venv`）で選択します。セットアップ、依存関係のインストール、同期は実行しません。GPU は利用可能な CUDA/ROCm、XPU の順に自動選択します。CPU のみで実行したい場合は `--device cpu` を指定してください（GPU 転送性能の評価にはなりません）。
+
+### 比較条件
+
+| モード | CPUプリフェッチ | Pinned Memory（GPU使用時） | デバイス転送 |
+| --- | --- | --- | --- |
+| `non_blocking`（基準） | あり | あり | 学習 Stream 上で `to(non_blocking=True)` |
+| `device_prefetch` | あり | あり | Uploader Thread と専用 Stream で先行転送 |
+| `blocking`（オプション） | あり | あり | `to(non_blocking=False)` |
+
+標準 DataLoader に対しても複数ワーカー、CPU プリフェッチ、Pinned Memory を有効にし、非同期転送を使用する基準条件と比較します。同期転送との比較も追加する場合は `--include-blocking` を指定します。
+
+### モデルとデータセット
+
+MobileNet 風の小規模な CNN（通常の畳み込み、3段の Depthwise Separable Convolution、Global Average Pooling、全結合層）を使用します。Cross Entropy Loss と SGD（学習率 0.01、momentum 0.9）で Forward、Backward、パラメータ更新まで実行します。AMP は使用しません。
+
+画像は RAM 上に事前生成した合成 RGB FP32 データ（128 枚の画像バンクを反復参照し、10 クラスの固定ラベルを付与）です。外部データセットのダウンロードや torchvision は不要です。各バッチは CPU DataLoader で通常どおり collate してから転送します。JPEG デコード・データ拡張・ディスク I/O の影響を抑えるための合成データであり、分類精度や実データセットでの学習速度を評価するものではありません。
+
+### デフォルト設定
+
+| パラメータ | デフォルト | CLI |
+| --- | ---: | --- |
+| 入力解像度 | 224×224 | `--image-size` |
+| バッチサイズ | 32 | `--batch-size` |
+| CPU ワーカー数 | 4 | `--workers` |
+| CPU プリフェッチ数（ワーカーごと） | 2 | `--cpu-prefetch` |
+| デバイスプリフェッチ枠数 | 4 | `--device-prefetch` |
+| Persistent Workers | 有効（workers > 0） | — |
+| Pinned Memory | 有効（GPU使用時） | `--no-pin-memory` で無効化 |
+| ウォームアップ | 20 step | `--warmup-steps` |
+| 計測 | 100 step | `--steps` |
+| 繰り返し | 各条件3回 | `--repeats` |
+| 画像バンクの枚数 | 128 | `--bank-size` |
+| メインプロセスの PyTorch CPU スレッド数 | 2 | `--cpu-threads` |
+| 乱数シード | 1234 | `--seed` |
+
+1バッチの画像データ量は約18.375 MiB（ラベルを除く）です。Linux では多くのワーカー・先読み枠が /dev/shm の容量を消費します。共有メモリ不足やホストメモリ不足が発生する場合は、ワーカー数、先読み数、画像サイズ、画像バンクの枚数を減らしてください。
+
+### 実行例
+
+```sh
+# CUDA を明示して比較（同期転送条件も追加）
+python run_benchmark.py --device cuda:0 --include-blocking --output benchmark_results.json
+
+# ワーカー数とデバイス先読み数を変更して計測
+python run_benchmark.py --workers 8 --cpu-prefetch 3 --device-prefetch 8 --steps 300 --repeats 5 --output benchmark_w8_p8.json
+
+# XPU 用の構築済み環境を指定
+python run_benchmark.py --venv .venv-xpu --device xpu:0
+
+# CPU で短時間の動作確認
+python run_benchmark.py --device cpu --workers 2 --image-size 32 --batch-size 2 --warmup-steps 2 --steps 4 --repeats 2
+```
+
+### 測定方法と出力
+
+各試行でモデルと optimizer を初期化し直し、同じ乱数シードと同じデータ順序を使います。CPU DataLoader は共通で、ワーカーを再利用します。試行の実行順は反復ごとに反転させます。
+
+ウォームアップ後に現在の演算 Stream を同期し、所定ステップの学習を計測します。最後に演算 Stream を同期して、必要なデータ転送と学習演算の完了を待った時刻までを含めます。各ステップでの同期や loss.item() は行わず、ワーカー起動、モデル生成、ウォームアップ、エポック終端処理を計測区間から除外します。
+
+出力項目：
+
+- `ms_per_step`：計測区間の実時間 / ステップ数
+- `images_per_s`：画像処理スループット
+- `host_next_mean_ms` / `host_next_p95_ms`：CPU スレッドから見たバッチ取得時間の平均 / 95 パーセンタイル
+- `host_copy_submit_mean_ms`：基準条件での CPU 側転送呼び出し時間（JSON に記録）
+- `speedup_vs_non_blocking`：基準条件の試行時間中央値 / 比較条件の試行時間中央値
+- `time_reduction_pct`：基準条件に対する処理時間の短縮率（負の場合は遅延）
+
+条件ごとの試行時間の中央値、最小値、最大値とスループットをまとめます。`--output PATH` を指定すると、実行設定、デバイス、全試行の計測値および集計結果を JSON に保存します。
+
+CPU 側のバッチ取得時間は GPU のアイドル時間や DMA 転送時間を直接表すものではありません。実際の転送と演算の重複は PyTorch Profiler や Nsight Systems 等で別途観測してください。CPU 側のデータ供給がボトルネックになっていないことは保証されないため、必要に応じてワーカー数を変更して比較してください。
